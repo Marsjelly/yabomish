@@ -27,6 +27,37 @@ check_xcode() {
     fi
 }
 
+# Prefer the macOS 26 SDK: from SDK 27 on, SwiftUI's @State needs the
+# SwiftUIMacros plugin, which only ships with full Xcode, not Command Line Tools.
+# An explicit SDKROOT always wins.
+pick_sdk() {
+    if [ -n "$SDKROOT" ]; then
+        SDK_PATH="$SDKROOT"
+    else
+        local DEV; DEV=$(xcode-select -p)
+        local CAND
+        SDK_PATH=""
+        for CAND in "$DEV/SDKs/MacOSX26.sdk" \
+                    "$DEV/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.sdk"; do
+            [ -d "$CAND" ] && { SDK_PATH="$CAND"; break; }
+        done
+        if [ -z "$SDK_PATH" ]; then
+            SDK_PATH=$(xcrun --show-sdk-path)
+            warn "macOS 26 SDK not found, using default SDK: $SDK_PATH"
+            warn "If the build fails with 'SwiftUIMacros' errors, install full Xcode"
+        fi
+    fi
+    printf "${C}> SDK: %s${N}\n" "$SDK_PATH"
+}
+
+# Ad-hoc sign the whole bundle so Info.plist and Resources are sealed;
+# the linker-only signature is rejected by newer macOS input method loading.
+sign_app() {
+    local APP="$1"; shift
+    "$@" codesign --force --deep -s - "$APP" >/dev/null 2>&1 || err "codesign failed: $APP"
+    "$@" codesign --verify "$APP" 2>/dev/null || err "codesign verify failed: $APP"
+}
+
 build_im() {
     local MODE="${1:-full}"
     printf "${C}> 編譯輸入法 (%s)...${N}\n" "$MODE"
@@ -61,10 +92,11 @@ build_im() {
 
     swiftc -module-name YabomishIM \
         -target arm64-apple-macos14.0 \
-        -sdk "$(xcrun --show-sdk-path)" -O \
+        -sdk "$SDK_PATH" -O \
         -o "$IM_APP/Contents/MacOS/YabomishIM" \
         $(find "$IM_SRC" -name "*.swift" | sort)
 
+    sign_app "$IM_APP"
     ok "YabomishIM.app [$MODE] (build $STAMP.$HASH, $(du -sh "$IM_APP" | cut -f1))"
 }
 
@@ -78,12 +110,13 @@ build_prefs() {
 
     swiftc -module-name YabomishPrefs \
         -target arm64-apple-macos14.0 \
-        -sdk "$(xcrun --show-sdk-path)" -O \
+        -sdk "$SDK_PATH" -O \
         -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
         -o "$PREFS_APP/Contents/MacOS/YabomishPrefs" \
         "$PREFS_DIR"/Sources/*.swift
 
     chmod +x "$PREFS_APP/Contents/MacOS/YabomishPrefs"
+    sign_app "$PREFS_APP"
     ok "YabomishPrefs.app"
 }
 
@@ -107,6 +140,8 @@ install_im() {
     case "$LBL" in
         yabo) sudo /usr/libexec/PlistBuddy -c "Set :CFBundleName Yabo" "$PLIST";;
     esac
+    # The icon and name tweaks above change sealed files, so re-sign
+    sign_app "$INSTALL_DIR/YabomishIM.app" sudo
 
     # 字表
     mkdir -p "$USER_DIR/tables"
@@ -169,6 +204,7 @@ show_menu() {
 }
 
 check_xcode
+pick_sdk
 while true; do
     show_menu; read -r choice; echo ""
     case "$choice" in
